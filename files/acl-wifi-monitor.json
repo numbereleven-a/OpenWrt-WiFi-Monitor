@@ -1,6 +1,15 @@
 {
   "luci-app-wifi-monitor": {
-    "description": "Read Wi-Fi monitor status",
-    "read": { "ubus": { "wifi-monitor": [ "status" ] } }
+    "description": "Monitor Wi-Fi clients, radio health, events, channel scan and client controls",
+    "read": {
+      "ubus": {
+        "wifi-monitor": [ "status", "events", "scan" ]
+      }
+    },
+    "write": {
+      "ubus": {
+        "wifi-monitor": [ "disconnect", "steer" ]
+      }
+    }
   }
 }

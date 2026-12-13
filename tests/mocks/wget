@@ -3,15 +3,20 @@ set -eu
 test "$1" = '-O'
 out=$2
 url=$3
+ver=$(cat "$WM_TEST_SOURCE/VERSION")
 case "$url" in
     https://raw.githubusercontent.com/numbereleven-a/OpenWrt-WiFi-Monitor/main/install.sh)
         [ "${WM_TEST_FAULT:-}" != download-installer ] || exit 8
-        exec /bin/cp "$WM_TEST_SOURCE/install.sh" "$out"
+        exec "${WM_REAL_CP:-/bin/cp}" "$WM_TEST_SOURCE/install.sh" "$out"
         ;;
-    https://raw.githubusercontent.com/numbereleven-a/OpenWrt-WiFi-Monitor/v1.1.0/files/*)
+    "https://raw.githubusercontent.com/numbereleven-a/OpenWrt-WiFi-Monitor/v$ver/files/"*)
         [ "${WM_TEST_FAULT:-}" != download-payload ] || exit 8
         printf '%s\n' "$url" >> "$WM_TEST_LOG"
-        exec /bin/cp "$WM_TEST_SOURCE/files/${url##*/}" "$out"
+        if [ "${WM_TEST_FAULT:-}" = corrupt-payload ] && [ "${url##*/}" = 'wifi-monitor.js' ]; then
+            echo 'corrupted-file' > "$out"
+            exit 0
+        fi
+        exec "${WM_REAL_CP:-/bin/cp}" "$WM_TEST_SOURCE/files/${url##*/}" "$out"
         ;;
-    *) echo "Unexpected download URL" >&2; exit 1;;
+    *) echo "Unexpected download URL: $url" >&2; exit 1;;
 esac

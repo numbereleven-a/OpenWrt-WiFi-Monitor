@@ -2,10 +2,10 @@
 if [ "${WM_TEST_FAULT:-}" = promote ]; then
     case "$3" in */view/wifi-monitor.js)
         # A failure after replacing the destination also needs an undo.
-        /bin/mv "$@"
+        "${WM_REAL_MV:-/bin/mv}" "$@"
         echo 'Simulated replacement failure' >&2
         exit 1
         ;;
     esac
 fi
-exec /bin/mv "$@"
+exec "${WM_REAL_MV:-/bin/mv}" "$@"

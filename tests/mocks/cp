@@ -6,4 +6,4 @@ if [ "${WM_TEST_FAULT:-}" = stage-copy ]; then
         ;;
     esac
 fi
-exec /bin/cp "$@"
+exec "${WM_REAL_CP:-/bin/cp}" "$@"

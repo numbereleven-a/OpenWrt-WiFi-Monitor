@@ -1,54 +1,1100 @@
 #!/bin/sh
-. /usr/share/libubox/jshn.sh
-case "$1:$2" in
-list:*) echo '{"status":{}}'; exit 0 ;;
-call:status) ;;
-*) exit 1 ;;
-esac
-json_init
-json_add_int timestamp "$(date +%s)"
-json_add_array devices
-errors=''
-ifaces=$(iw dev 2>/dev/null) || { echo '{"error":"Unable to list Wi-Fi interfaces"}'; exit 0; }
-for iface in $(printf '%s\n' "$ifaces" | awk '$1 == "Interface" {print $2}'); do
-    info=$(iw dev "$iface" info 2>/dev/null)
-    ssid=$(printf '%s\n' "$info" | sed -n 's/^[[:space:]]*ssid //p')
-    freq=$(printf '%s\n' "$info" | awk '$1 == "channel" {gsub(/\(/,"",$3); print $3}')
-    band='unknown'
-    [ "${freq:-0}" -ge 2400 ] && band='2.4'
-    [ "${freq:-0}" -ge 4900 ] && band='5'
-    [ "${freq:-0}" -ge 5925 ] && band='6'
-    dump=$(iw dev "$iface" station dump 2>/dev/null) || { errors="$errors $iface"; continue; }
-    rows=$(printf '%s\n' "$dump" | awk '
-    function emit() {if (mac != "") print mac "|" signal "|" duration "|" rx "|" tx}
-    /^Station / {emit(); mac=$2; signal=""; duration=""; rx=""; tx=""}
-    $1=="signal:" {signal=$2}
-    $1=="signal" && $2=="avg:" {signal=$3}
-    $1=="connected" && $2=="time:" {duration=$3}
-    $1=="rx" && $2=="bitrate:" {rx=$3}
-    $1=="tx" && $2=="bitrate:" {tx=$3}
-    END {emit()}')
-    [ -z "$rows" ] && continue
-    while IFS='|' read -r mac signal duration rx tx; do
-        lease=$(awk -v mac="$mac" 'tolower($2)==tolower(mac) {print $3 "|" $4; exit}' /tmp/dhcp.leases 2>/dev/null)
-        ip=${lease%%|*}; hostname=${lease#*|}
-        [ "$hostname" = '*' ] && hostname=''
-        json_add_object ''
-        json_add_string mac "$mac"
-        json_add_string ip "$ip"
-        json_add_string hostname "$hostname"
-        json_add_string iface "$iface"
-        json_add_string ssid "$ssid"
-        json_add_string band "$band"
-        for field in signal duration rx tx; do
-            case "$field" in signal) value=$signal;; duration) value=$duration;; rx) value=$rx;; tx) value=$tx;; esac
-            if [ -n "$value" ]; then json_add_double "$field" "$value"; else json_add_null "$field"; fi
-        done
-        json_close_object
-    done <<EOF
-$rows
+. "${WM_JSHN_SH:-/usr/share/libubox/jshn.sh}"
+
+US=$(printf '\037')
+
+is_uint() {
+    case "$1" in
+        ''|*[!0-9]*) return 1 ;;
+        *) return 0 ;;
+    esac
+}
+
+is_int() {
+    case "$1" in
+        ''|'-') return 1 ;;
+        -*)
+            case "${1#-}" in
+                ''|*[!0-9]*) return 1 ;;
+                *) return 0 ;;
+            esac
+            ;;
+        *[!0-9]*) return 1 ;;
+        *) return 0 ;;
+    esac
+}
+
+is_num() {
+    case "$1" in
+        ''|'-'|'.'|'-.') return 1 ;;
+        *)
+            printf '%s\n' "$1" | awk '/^-?[0-9]+(\.[0-9]+)?$/ {ok=1} END {exit ok ? 0 : 1}'
+            ;;
+    esac
+}
+
+is_mac() {
+    printf '%s\n' "$1" | awk '/^[0-9a-fA-F]{2}(:[0-9a-fA-F]{2}){5}$/ {ok=1} END {exit ok ? 0 : 1}'
+}
+
+unescape_ssid() {
+    case "$1" in
+        *\\*)
+            esc=$(printf '%s' "$1" | awk '
+            {
+                s = $0; out = ""
+                while (length(s) > 0) {
+                    if (substr(s, 1, 2) == "\\x" && substr(s, 3, 2) ~ /^[0-9a-fA-F][0-9a-fA-F]$/) {
+                        hex = tolower(substr(s, 3, 2))
+                        hi = index("0123456789abcdef", substr(hex, 1, 1)) - 1
+                        lo = index("0123456789abcdef", substr(hex, 2, 1)) - 1
+                        val = hi * 16 + lo
+                        if (val >= 32 && val != 127) {
+                            out = out sprintf("\\0%03o", val)
+                        } else {
+                            out = out " "
+                        }
+                        s = substr(s, 5)
+                    } else if (substr(s, 1, 2) == "\\\\") {
+                        out = out "\\\\"
+                        s = substr(s, 3)
+                    } else if (substr(s, 1, 1) == "\\") {
+                        out = out "\\\\"
+                        s = substr(s, 2)
+                    } else {
+                        out = out substr(s, 1, 1)
+                        s = substr(s, 2)
+                    }
+                }
+                printf "%s", out
+            }')
+            printf '%b' "$esc"
+            ;;
+        *)
+            printf '%s' "$1"
+            ;;
+    esac
+}
+
+get_lease_files() {
+    if [ -n "${WM_DHCP_LEASES:-}" ]; then
+        printf '%s\n' "$WM_DHCP_LEASES"
+        return
+    fi
+    uci_lease=''
+    if command -v uci >/dev/null 2>&1; then
+        uci_lease=$(uci -q get dhcp.@dnsmasq[0].leasefile 2>/dev/null || true)
+    fi
+    if [ -n "$uci_lease" ] && [ -f "$uci_lease" ]; then
+        printf '%s\n' "$uci_lease"
+    fi
+    if [ "$uci_lease" != '/tmp/dhcp.leases' ] && [ -f '/tmp/dhcp.leases' ]; then
+        printf '%s\n' '/tmp/dhcp.leases'
+    fi
+}
+
+emit_host_sources() {
+    printf '===DHCP===\n'
+    for lf in $(get_lease_files); do
+        cat "$lf" 2>/dev/null || true
+    done
+    printf '===ETHERS===\n'
+    cat "${WM_ETHERS_FILE:-/etc/ethers}" 2>/dev/null || true
+    printf '===UCI===\n'
+    if command -v uci >/dev/null 2>&1; then
+        uci show dhcp 2>/dev/null || true
+    fi
+    printf '===NEIGH===\n'
+    if command -v ip >/dev/null 2>&1; then
+        ip neigh show 2>/dev/null || true
+    fi
+    printf '===ARP===\n'
+    cat "${WM_ARP_FILE:-/proc/net/arp}" 2>/dev/null || true
+}
+
+parse_ap_ifaces() {
+    printf '%s\n' "$1" | awk -v US="$US" '
+    function band_of(f) {
+        if (f >= 2400 && f < 2500) return "2.4"
+        if (f >= 4900 && f < 5925) return "5"
+        if (f >= 5925 && f <= 7125) return "6"
+        return "unknown"
+    }
+    function emit() {
+        if (iface != "" && (itype == "AP" || itype == "AP/VLAN")) {
+            b = (freq != "" ? band_of(freq + 0) : "unknown")
+            print phy US iface US bssid US b US ch US freq US width US txpwr US ssid
+        }
+    }
+    /^phy#/ {
+        emit()
+        phy = $1
+        iface = ""; itype = ""; bssid = ""; ssid = ""; ch = ""; freq = ""; width = ""; txpwr = ""
+        next
+    }
+    $1 == "Unnamed/non-netdev" {
+        emit()
+        iface = ""; itype = ""; bssid = ""; ssid = ""; ch = ""; freq = ""; width = ""; txpwr = ""
+        next
+    }
+    $1 == "Interface" {
+        emit()
+        iface = $2; itype = ""; bssid = ""; ssid = ""; ch = ""; freq = ""; width = ""; txpwr = ""
+        next
+    }
+    iface == "" { next }
+    $1 == "type" {
+        itype = $2
+        if (NF >= 3 && $2 == "mesh") itype = $2 " " $3
+        next
+    }
+    $1 == "addr" && bssid == "" {
+        bssid = tolower($2)
+        next
+    }
+    $1 == "ssid" && ssid == "" {
+        line = $0
+        sub(/^[[:space:]]*ssid[[:space:]]/, "", line)
+        ssid = line
+        next
+    }
+    $1 == "channel" && freq == "" {
+        if ($2 ~ /^[0-9]+$/) ch = $2
+        f = $3
+        gsub(/[^0-9]/, "", f)
+        if (f ~ /^[0-9]+$/) freq = f
+        for (i = 4; i <= NF; i++) {
+            if ($i == "width:" && (i + 1) <= NF) {
+                w = $(i + 1)
+                gsub(/[^0-9]/, "", w)
+                if (w ~ /^[0-9]+$/) width = w
+            }
+        }
+        next
+    }
+    $1 == "txpower" && txpwr == "" {
+        if ($2 ~ /^-?[0-9]+(\.[0-9]+)?$/) txpwr = $2
+        next
+    }
+    END { emit() }'
+}
+
+iface_is_ap() {
+    target=$1
+    ap_rows=$2
+    printf '%s\n' "$ap_rows" | awk -F "$US" -v t="$target" '$2 == t {found=1; exit} END {exit found ? 0 : 1}'
+}
+
+parse_survey_in_use() {
+    awk -v US="$US" '
+    function flush() {
+        if (in_use) {
+            print noise US active US busy US rx US tx
+            found = 1
+            exit
+        }
+    }
+    /^[[:space:]]*frequency:/ {
+        flush()
+        in_use = (index($0, "[in use]") > 0) ? 1 : 0
+        noise = ""; active = ""; busy = ""; rx = ""; tx = ""
+        next
+    }
+    !in_use { next }
+    /^[[:space:]]*noise:/ {
+        for (i = 2; i <= NF; i++) if ($i ~ /^-?[0-9]+$/) { noise = $i; break }
+        next
+    }
+    /channel active time:/ {
+        for (i = 1; i <= NF; i++) if ($i ~ /^[0-9]+$/) { active = $i; break }
+        next
+    }
+    /channel busy time:/ {
+        for (i = 1; i <= NF; i++) if ($i ~ /^[0-9]+$/) { busy = $i; break }
+        next
+    }
+    /channel receive time:/ {
+        for (i = 1; i <= NF; i++) if ($i ~ /^[0-9]+$/) { rx = $i; break }
+        next
+    }
+    /channel transmit time:/ {
+        for (i = 1; i <= NF; i++) if ($i ~ /^[0-9]+$/) { tx = $i; break }
+        next
+    }
+    END { if (!found) flush() }'
+}
+
+get_hostapd_dfs() {
+    iface=$1
+    command -v ubus >/dev/null 2>&1 || return 0
+    raw=$(ubus -t 1 call "hostapd.$iface" get_status 2>/dev/null) || return 0
+    printf '%s\n' "$raw" | awk '
+    /"state"/ {
+        s = $0; sub(/.*"state"[[:space:]]*:[[:space:]]*"/, "", s); sub(/".*/, "", s); state = s
+    }
+    /"cac_time_left_seconds"/ {
+        c = $0; sub(/.*"cac_time_left_seconds"[[:space:]]*:[[:space:]]*/, "", c); sub(/[^0-9].*/, "", c); cac = c
+    }
+    END {
+        if (cac != "" && (cac + 0) > 0) print "cac:" cac
+        else if (state != "" && state != "ENABLED") print state
+    }'
+}
+
+handle_status() {
+    ifaces_raw=$(iw dev 2>/dev/null) || {
+        json_init
+        json_add_string error 'Unable to list Wi-Fi interfaces'
+        json_dump
+        exit 0
+    }
+    ap_rows=$(parse_ap_ifaces "$ifaces_raw")
+
+    errors=''
+    radio_rows=''
+    station_stream=''
+
+    if [ -n "$ap_rows" ]; then
+        while IFS="$US" read -r phy iface bssid band ch freq width txpwr ssid_raw; do
+            [ -n "$iface" ] || continue
+            ssid=$(unescape_ssid "$ssid_raw")
+
+            survey=$(iw dev "$iface" survey dump 2>/dev/null | parse_survey_in_use || true)
+            noise=''; active_ms=''; busy_ms=''; rx_ms=''; tx_ms=''
+            if [ -n "$survey" ]; then
+                IFS="$US" read -r noise active_ms busy_ms rx_ms tx_ms <<EOF
+$survey
 EOF
-done
-json_close_array
-json_add_string warning "$errors"
-json_dump
+            fi
+            dfs_state=$(get_hostapd_dfs "$iface")
+
+            dump=''
+            if dump=$(iw dev "$iface" station dump 2>/dev/null); then
+                clients=$(printf '%s\n' "$dump" | awk '/^Station / {c++} END {print c+0}')
+                station_stream="${station_stream}===IFACE===${US}${iface}${US}${band}${US}${ch}${US}${noise}${US}${ssid}
+${dump}
+"
+            else
+                clients=0
+                errors="${errors:+$errors }$iface"
+            fi
+
+            radio_rows="${radio_rows}${iface}${US}${bssid}${US}${band}${US}${ch}${US}${freq}${US}${width}${US}${txpwr}${US}${noise}${US}${active_ms}${US}${busy_ms}${US}${rx_ms}${US}${tx_ms}${US}${dfs_state}${US}${clients}${US}${ssid}
+"
+        done <<EOF
+$ap_rows
+EOF
+    fi
+
+    device_rows=$({
+        emit_host_sources
+        printf '===STATIONS===\n'
+        printf '%s' "$station_stream"
+    } | awk -v US="$US" '
+    function prio_state(st) {
+        if (st == "REACHABLE") return 4
+        if (st == "DELAY" || st == "PROBE") return 3
+        if (st == "STALE") return 2
+        if (st == "PERMANENT") return 4
+        return 0
+    }
+    function parse_phy(line,   p, w, n, tmp, mcs) {
+        p = ""; w = ""; n = ""
+        if (index(line, "EHT-MCS") > 0) p = "Wi-Fi 7"
+        else if (index(line, "HE-MCS") > 0) p = "Wi-Fi 6"
+        else if (index(line, "VHT-MCS") > 0) p = "Wi-Fi 5"
+        else if (line ~ /[[:space:]]MCS[[:space:]]+[0-9]+/) p = "Wi-Fi 4"
+
+        if (index(line, "320MHz") > 0) w = "320"
+        else if (index(line, "160MHz") > 0) w = "160"
+        else if (index(line, "80MHz") > 0) w = "80"
+        else if (index(line, "40MHz") > 0) w = "40"
+        else if (p != "") w = "20"
+
+        tmp = line
+        if (sub(/.*(EHT|HE|VHT)-NSS[[:space:]]+/, "", tmp)) {
+            sub(/[^0-9].*/, "", tmp)
+            if (tmp ~ /^[0-9]+$/) n = tmp
+        } else if (p == "Wi-Fi 4") {
+            tmp = line
+            if (sub(/.*[[:space:]]MCS[[:space:]]+/, "", tmp)) {
+                sub(/[^0-9].*/, "", tmp)
+                if (tmp ~ /^[0-9]+$/) n = int((tmp + 0) / 8) + 1
+            }
+        }
+        return p US w US n
+    }
+    function emit_sta(   sig, snr, ip, ip_src, host, ip6, phy_info, sp, p_std, p_w, p_n) {
+        if (mac == "") return
+        sig = (sig_avg != "" && (sig_avg + 0) < 0) ? sig_avg : ((sig_cur != "" && (sig_cur + 0) < 0) ? sig_cur : "")
+        snr = (sig != "" && cur_noise != "" && (cur_noise + 0) < 0) ? ((sig + 0) - (cur_noise + 0)) : ""
+
+        ip = ""; ip_src = ""; host = ""; ip6 = ""
+        if (mac in dhcp_ip) {
+            ip = dhcp_ip[mac]; ip_src = "dhcp"
+        } else if (mac in neigh_v4) {
+            ip = neigh_v4[mac]; ip_src = "arp"
+        } else if (mac in uci_ip) {
+            ip = uci_ip[mac]; ip_src = "static"
+        }
+
+        if (mac in dhcp_host && dhcp_host[mac] != "") host = dhcp_host[mac]
+        else if (mac in uci_host && uci_host[mac] != "") host = uci_host[mac]
+        else if (mac in eth_host && eth_host[mac] != "") host = eth_host[mac]
+
+        if (mac in neigh_v6_g) ip6 = neigh_v6_g[mac]
+        else if (mac in neigh_v6_l) ip6 = neigh_v6_l[mac]
+
+        phy_info = (tx_phy != "" ? tx_phy : rx_phy)
+        p_std = ""; p_w = ""; p_n = ""
+        if (phy_info != "") {
+            split(phy_info, sp, US)
+            p_std = sp[1]; p_w = sp[2]; p_n = sp[3]
+        }
+
+        print mac US ip US ip6 US host US ip_src US cur_iface US cur_band US cur_ch US sig US chains US cur_noise US snr US dur US inact US rx_rate US tx_rate US rx_bytes US tx_bytes US tx_pkts US tx_ret US tx_fail US exp_thr US p_std US p_w US p_n US auth US mfp US wme US pwr US cur_ssid
+    }
+    /^===DHCP===$/ { sec = "dhcp"; next }
+    /^===ETHERS===$/ { sec = "ethers"; next }
+    /^===UCI===$/ { sec = "uci"; next }
+    /^===NEIGH===$/ { sec = "neigh"; next }
+    /^===ARP===$/ { sec = "arp"; next }
+    /^===STATIONS===$/ {
+        for (idx in uci_sec_macs) {
+            n = split(uci_sec_macs[idx], ml, /[[:space:]]+/)
+            for (i = 1; i <= n; i++) {
+                m = tolower(ml[i])
+                if (m ~ /^[0-9a-f]{2}(:[0-9a-f]{2}){5}$/) {
+                    if ((idx in uci_sec_name) && !(m in uci_host)) uci_host[m] = uci_sec_name[idx]
+                    if ((idx in uci_sec_ip) && !(m in uci_ip)) uci_ip[m] = uci_sec_ip[idx]
+                }
+            }
+        }
+        sec = "sta"
+        next
+    }
+    sec == "dhcp" {
+        if (NF >= 4) {
+            exp_ts = $1 + 0
+            m = tolower($2)
+            if (!(m in dhcp_exp) || exp_ts >= dhcp_exp[m]) {
+                dhcp_exp[m] = exp_ts
+                dhcp_ip[m] = $3
+                dhcp_host[m] = ($4 == "*" ? "" : $4)
+            }
+        }
+        next
+    }
+    sec == "ethers" {
+        if ($0 ~ /^[[:space:]]*#/ || NF < 2) next
+        m = tolower($1)
+        if (m ~ /^[0-9a-f]{2}(:[0-9a-f]{2}){5}$/ && $2 !~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/) {
+            eth_host[m] = $2
+        }
+        next
+    }
+    sec == "uci" {
+        if ($0 ~ /^dhcp\.[^.]+\.(name|mac|ip)=/) {
+            line = $0
+            sub(/^dhcp\./, "", line)
+            dot = index(line, ".")
+            idx = substr(line, 1, dot - 1)
+            rest = substr(line, dot + 1)
+            eq = index(rest, "=")
+            key = substr(rest, 1, eq - 1)
+            val = substr(rest, eq + 1)
+            gsub(/'\''/, "", val)
+            if (key == "name") uci_sec_name[idx] = val
+            else if (key == "ip") uci_sec_ip[idx] = val
+            else if (key == "mac") uci_sec_macs[idx] = (idx in uci_sec_macs ? uci_sec_macs[idx] " " val : val)
+        }
+        next
+    }
+    sec == "neigh" {
+        ip_tok = $1; m = ""; st = $NF
+        for (i = 2; i < NF; i++) {
+            if ($i == "lladdr" && (i + 1) <= NF) { m = tolower($(i + 1)); break }
+        }
+        p = prio_state(st)
+        if (m == "" || p == 0) next
+        if (index(ip_tok, ":") > 0) {
+            if (tolower(ip_tok) ~ /^fe80:/) {
+                if (!(m in neigh_v6_l)) neigh_v6_l[m] = ip_tok
+            } else {
+                if (!(m in neigh_v6_gp) || p > neigh_v6_gp[m]) { neigh_v6_gp[m] = p; neigh_v6_g[m] = ip_tok }
+            }
+        } else if (ip_tok ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/) {
+            if (!(m in neigh_v4_p) || p > neigh_v4_p[m]) { neigh_v4_p[m] = p; neigh_v4[m] = ip_tok }
+        }
+        next
+    }
+    sec == "arp" {
+        if (NF < 4 || $3 == "0x0" || $1 !~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/) next
+        m = tolower($4)
+        if (m ~ /^[0-9a-f]{2}(:[0-9a-f]{2}){5}$/ && m != "00:00:00:00:00:00" && !(m in neigh_v4)) {
+            neigh_v4[m] = $1
+        }
+        next
+    }
+    sec == "sta" {
+        if (index($0, "===IFACE===" US) == 1) {
+            emit_sta()
+            mac = ""
+            split($0, f, US)
+            cur_iface = f[2]; cur_band = f[3]; cur_ch = f[4]; cur_noise = f[5]; cur_ssid = f[6]
+            next
+        }
+        if (/^Station /) {
+            emit_sta()
+            mac = tolower($2)
+            sig_cur = ""; sig_avg = ""; chains = ""; dur = ""; inact = ""
+            rx_rate = ""; tx_rate = ""; rx_bytes = ""; tx_bytes = ""
+            tx_pkts = ""; tx_ret = ""; tx_fail = ""; exp_thr = ""
+            tx_phy = ""; rx_phy = ""; auth = ""; mfp = ""; wme = ""; pwr = ""
+            next
+        }
+        if (mac == "") next
+        if ($1 == "signal:") {
+            if ($2 ~ /^-?[0-9]+$/) sig_cur = $2
+            if (index($0, "[") > 0 && index($0, "]") > 0) {
+                c = $0; sub(/^[^[]*\[/, "", c); sub(/\].*/, "", c); gsub(/[[:space:]]+/, "", c)
+                if (c ~ /^-?[0-9]+(,-?[0-9]+)*$/) chains = c
+            }
+            next
+        }
+        if ($1 == "signal" && $2 == "avg:") {
+            if ($3 ~ /^-?[0-9]+$/) sig_avg = $3
+            if (chains == "" && index($0, "[") > 0 && index($0, "]") > 0) {
+                c = $0; sub(/^[^[]*\[/, "", c); sub(/\].*/, "", c); gsub(/[[:space:]]+/, "", c)
+                if (c ~ /^-?[0-9]+(,-?[0-9]+)*$/) chains = c
+            }
+            next
+        }
+        if ($1 == "connected" && $2 == "time:") { if ($3 ~ /^[0-9]+$/) dur = $3; next }
+        if ($1 == "inactive" && $2 == "time:") { if ($3 ~ /^[0-9]+$/) inact = $3; next }
+        if ($1 == "rx" && $2 == "bytes:") { if ($3 ~ /^[0-9]+$/) rx_bytes = $3; next }
+        if ($1 == "tx" && $2 == "bytes:") { if ($3 ~ /^[0-9]+$/) tx_bytes = $3; next }
+        if ($1 == "tx" && $2 == "packets:") { if ($3 ~ /^[0-9]+$/) tx_pkts = $3; next }
+        if ($1 == "tx" && $2 == "retries:") { if ($3 ~ /^[0-9]+$/) tx_ret = $3; next }
+        if ($1 == "tx" && $2 == "failed:") { if ($3 ~ /^[0-9]+$/) tx_fail = $3; next }
+        if ($1 == "rx" && $2 == "bitrate:") {
+            if ($3 ~ /^[0-9]+(\.[0-9]+)?$/) rx_rate = $3
+            rx_phy = parse_phy($0)
+            next
+        }
+        if ($1 == "tx" && $2 == "bitrate:") {
+            if ($3 ~ /^[0-9]+(\.[0-9]+)?$/) tx_rate = $3
+            tx_phy = parse_phy($0)
+            next
+        }
+        if ($1 == "expected" && $2 == "throughput:") {
+            v = $3; sub(/Mbps$/, "", v)
+            if (v ~ /^[0-9]+(\.[0-9]+)?$/) exp_thr = v
+            next
+        }
+        if ($1 == "authorized:") { auth = ($2 == "yes" ? "1" : "0"); next }
+        if ($1 == "MFP:") { mfp = ($2 == "yes" ? "1" : "0"); next }
+        if ($1 == "WME/WMM:") { wme = ($2 == "yes" ? "1" : "0"); next }
+        if ($1 == "power" && $2 == "save:") { pwr = ($3 == "yes" || $3 == "on" ? "1" : "0"); next }
+    }
+    END { emit_sta() }')
+
+    usteer_rows=''
+    if command -v ubus >/dev/null 2>&1 && ubus -t 1 -S list usteer 2>/dev/null | grep -qx 'usteer'; then
+        usteer_raw=$(ubus -t 1 call usteer remote_info 2>/dev/null || true)
+        if [ -n "$usteer_raw" ]; then
+            usteer_rows=$(printf '%s\n' "$usteer_raw" | awk -v US="$US" '
+            function emit() {
+                if (node != "" && (ssid != "" || freq != "")) {
+                    print node US ssid US freq US n_assoc US load
+                }
+            }
+            /^[[:space:]]*"[^"]+"[[:space:]]*:[[:space:]]*\{/ {
+                k = $0; sub(/^[[:space:]]*"/, "", k); sub(/".*/, "", k)
+                if (k != "roam_events") {
+                    emit()
+                    node = k; ssid = ""; freq = ""; n_assoc = ""; load = ""
+                }
+                next
+            }
+            /"ssid"/ { s=$0; sub(/.*"ssid"[[:space:]]*:[[:space:]]*"/, "", s); sub(/".*/, "", s); ssid=s; next }
+            /"freq"/ { v=$0; sub(/.*"freq"[[:space:]]*:[[:space:]]*/, "", v); sub(/[^0-9].*/, "", v); freq=v; next }
+            /"n_assoc"/ { v=$0; sub(/.*"n_assoc"[[:space:]]*:[[:space:]]*/, "", v); sub(/[^0-9].*/, "", v); n_assoc=v; next }
+            /"load"/ { v=$0; sub(/.*"load"[[:space:]]*:[[:space:]]*/, "", v); sub(/[^0-9].*/, "", v); load=v; next }
+            END { emit() }')
+        fi
+    fi
+
+    json_init
+    json_add_int timestamp "$(date +%s)"
+
+    json_add_array radios
+    if [ -n "$radio_rows" ]; then
+        while IFS="$US" read -r iface bssid band ch freq width txpwr noise active_ms busy_ms rx_ms tx_ms dfs_state clients ssid; do
+            [ -n "$iface" ] || continue
+            json_add_object ''
+            json_add_string iface "$iface"
+            json_add_string bssid "$bssid"
+            json_add_string ssid "$ssid"
+            json_add_string band "$band"
+            if is_uint "$ch"; then json_add_int channel "$ch"; else json_add_null channel; fi
+            if is_uint "$freq"; then json_add_int freq "$freq"; else json_add_null freq; fi
+            if is_uint "$width"; then json_add_int width "$width"; else json_add_null width; fi
+            if is_num "$txpwr"; then json_add_double txpower "$txpwr"; else json_add_null txpower; fi
+            if is_int "$noise"; then json_add_int noise "$noise"; else json_add_null noise; fi
+            if is_uint "$active_ms"; then json_add_double active_ms "$active_ms"; else json_add_null active_ms; fi
+            if is_uint "$busy_ms"; then json_add_double busy_ms "$busy_ms"; else json_add_null busy_ms; fi
+            if is_uint "$rx_ms"; then json_add_double rx_ms "$rx_ms"; else json_add_null rx_ms; fi
+            if is_uint "$tx_ms"; then json_add_double tx_ms "$tx_ms"; else json_add_null tx_ms; fi
+            json_add_string dfs_state "$dfs_state"
+            if is_uint "$clients"; then json_add_int clients "$clients"; else json_add_int clients 0; fi
+            json_close_object
+        done <<EOF
+$radio_rows
+EOF
+    fi
+    json_close_array
+
+    json_add_array devices
+    if [ -n "$device_rows" ]; then
+        while IFS="$US" read -r mac ip ip6 host ip_src iface band ch sig chains noise snr dur inact rx_rate tx_rate rx_bytes tx_bytes tx_pkts tx_ret tx_fail exp_thr p_std p_w p_n auth mfp wme pwr ssid; do
+            [ -n "$mac" ] || continue
+            json_add_object ''
+            json_add_string mac "$mac"
+            json_add_string ip "$ip"
+            json_add_string ipv6 "$ip6"
+            json_add_string hostname "$host"
+            json_add_string ip_source "$ip_src"
+            json_add_string iface "$iface"
+            json_add_string ssid "$ssid"
+            json_add_string band "$band"
+            if is_uint "$ch"; then json_add_int channel "$ch"; else json_add_null channel; fi
+            if is_int "$sig"; then json_add_int signal "$sig"; else json_add_null signal; fi
+            json_add_string signal_chains "$chains"
+            if is_int "$noise"; then json_add_int noise "$noise"; else json_add_null noise; fi
+            if is_int "$snr"; then json_add_int snr "$snr"; else json_add_null snr; fi
+            if is_uint "$dur"; then json_add_int duration "$dur"; else json_add_null duration; fi
+            if is_uint "$inact"; then json_add_int inactive_ms "$inact"; else json_add_null inactive_ms; fi
+            if is_num "$rx_rate"; then json_add_double rx "$rx_rate"; else json_add_null rx; fi
+            if is_num "$tx_rate"; then json_add_double tx "$tx_rate"; else json_add_null tx; fi
+            if is_uint "$rx_bytes"; then json_add_double rx_bytes "$rx_bytes"; else json_add_null rx_bytes; fi
+            if is_uint "$tx_bytes"; then json_add_double tx_bytes "$tx_bytes"; else json_add_null tx_bytes; fi
+            if is_uint "$tx_pkts"; then json_add_double tx_packets "$tx_pkts"; else json_add_null tx_packets; fi
+            if is_uint "$tx_ret"; then json_add_double tx_retries "$tx_ret"; else json_add_null tx_retries; fi
+            if is_uint "$tx_fail"; then json_add_double tx_failed "$tx_fail"; else json_add_null tx_failed; fi
+            if is_num "$exp_thr"; then json_add_double expected_mbps "$exp_thr"; else json_add_null expected_mbps; fi
+            json_add_string phy "$p_std"
+            if is_uint "$p_w"; then json_add_int width "$p_w"; else json_add_null width; fi
+            if is_uint "$p_n"; then json_add_int nss "$p_n"; else json_add_null nss; fi
+            if [ "$auth" = '1' ]; then json_add_boolean authorized 1
+            elif [ "$auth" = '0' ]; then json_add_boolean authorized 0
+            else json_add_null authorized; fi
+            if [ "$mfp" = '1' ]; then json_add_boolean mfp 1
+            elif [ "$mfp" = '0' ]; then json_add_boolean mfp 0
+            else json_add_null mfp; fi
+            if [ "$wme" = '1' ]; then json_add_boolean wme 1
+            elif [ "$wme" = '0' ]; then json_add_boolean wme 0
+            else json_add_null wme; fi
+            if [ "$pwr" = '1' ]; then json_add_boolean powersave 1
+            elif [ "$pwr" = '0' ]; then json_add_boolean powersave 0
+            else json_add_null powersave; fi
+            json_close_object
+        done <<EOF
+$device_rows
+EOF
+    fi
+    json_close_array
+
+    json_add_array usteer
+    if [ -n "$usteer_rows" ]; then
+        while IFS="$US" read -r node ssid freq n_assoc load; do
+            [ -n "$node" ] || continue
+            json_add_object ''
+            json_add_string node "$node"
+            json_add_string ssid "$ssid"
+            if is_uint "$freq"; then json_add_int freq "$freq"; else json_add_null freq; fi
+            if is_uint "$n_assoc"; then json_add_int clients "$n_assoc"; else json_add_null clients; fi
+            if is_uint "$load"; then json_add_int load "$load"; else json_add_null load; fi
+            json_close_object
+        done <<EOF
+$usteer_rows
+EOF
+    fi
+    json_close_array
+
+    json_add_string warning "$errors"
+    json_dump
+}
+
+handle_events() {
+    input=$(cat)
+    limit=150
+    if [ -n "$input" ]; then
+        json_load "$input" 2>/dev/null || true
+        json_get_var req_limit limit 2>/dev/null || req_limit=''
+        if is_uint "$req_limit"; then
+            limit=$req_limit
+            [ "$limit" -lt 10 ] && limit=10
+            [ "$limit" -gt 500 ] && limit=500
+        fi
+    fi
+
+    if ! command -v logread >/dev/null 2>&1; then
+        json_init
+        json_add_string error 'logread is unavailable'
+        json_dump
+        exit 0
+    fi
+
+    event_rows=$({
+        emit_host_sources
+        printf '===LOG===\n'
+        logread 2>/dev/null || true
+    } | awk -v US="$US" -v LIMIT="$limit" '
+    function find_mac(s,   tmp) {
+        if (match(s, /[0-9a-fA-F]{2}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}/)) {
+            return tolower(substr(s, RSTART, RLENGTH))
+        }
+        return ""
+    }
+    function find_reason(s,   tmp) {
+        if (match(s, /reason=[0-9]+/)) {
+            tmp = substr(s, RSTART + 7, RLENGTH - 7)
+            return tmp
+        }
+        return ""
+    }
+    /^===DHCP===$/ { sec = "dhcp"; next }
+    /^===ETHERS===$/ { sec = "ethers"; next }
+    /^===UCI===$/ { sec = "uci"; next }
+    /^===NEIGH===$/ { sec = "neigh"; next }
+    /^===ARP===$/ { sec = "arp"; next }
+    /^===LOG===$/ {
+        for (idx in uci_sec_macs) {
+            n = split(uci_sec_macs[idx], ml, /[[:space:]]+/)
+            for (i = 1; i <= n; i++) {
+                m = tolower(ml[i])
+                if (m ~ /^[0-9a-f]{2}(:[0-9a-f]{2}){5}$/) {
+                    if ((idx in uci_sec_name) && !(m in uci_host)) uci_host[m] = uci_sec_name[idx]
+                    if ((idx in uci_sec_ip) && !(m in uci_ip)) uci_ip[m] = uci_sec_ip[idx]
+                }
+            }
+        }
+        sec = "log"
+        cnt = 0
+        next
+    }
+    sec == "dhcp" {
+        if (NF >= 4) {
+            m = tolower($2)
+            if (!(m in dhcp_exp) || ($1 + 0) >= dhcp_exp[m]) {
+                dhcp_exp[m] = $1 + 0; dhcp_ip[m] = $3
+                dhcp_host[m] = ($4 == "*" ? "" : $4)
+            }
+        }
+        next
+    }
+    sec == "ethers" {
+        if ($0 ~ /^[[:space:]]*#/ || NF < 2) next
+        m = tolower($1)
+        if (m ~ /^[0-9a-f]{2}(:[0-9a-f]{2}){5}$/ && $2 !~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/) eth_host[m] = $2
+        next
+    }
+    sec == "uci" {
+        if ($0 ~ /^dhcp\.[^.]+\.(name|mac|ip)=/) {
+            line = $0; sub(/^dhcp\./, "", line)
+            dot = index(line, "."); idx = substr(line, 1, dot - 1); rest = substr(line, dot + 1)
+            eq = index(rest, "="); key = substr(rest, 1, eq - 1); val = substr(rest, eq + 1)
+            gsub(/'\''/, "", val)
+            if (key == "name") uci_sec_name[idx] = val
+            else if (key == "ip") uci_sec_ip[idx] = val
+            else if (key == "mac") uci_sec_macs[idx] = (idx in uci_sec_macs ? uci_sec_macs[idx] " " val : val)
+        }
+        next
+    }
+    sec == "neigh" {
+        ip_tok = $1; m = ""
+        for (i = 2; i < NF; i++) if ($i == "lladdr" && (i + 1) <= NF) { m = tolower($(i + 1)); break }
+        if (m != "" && ip_tok ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ && !(m in neigh_v4)) neigh_v4[m] = ip_tok
+        next
+    }
+    sec == "arp" {
+        if (NF >= 4 && $3 != "0x0" && $1 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/) {
+            m = tolower($4)
+            if (m ~ /^[0-9a-f]{2}(:[0-9a-f]{2}){5}$/ && !(m in neigh_v4)) neigh_v4[m] = $1
+        }
+        next
+    }
+    sec == "log" {
+        if (index($0, "hostapd") == 0) next
+        ev = ""
+        if (index($0, "AP-STA-CONNECTED") > 0) ev = "connect"
+        else if (index($0, "AP-STA-DISCONNECTED") > 0) ev = "disconnect"
+        else if (index($0, "AP-STA-POSSIBLE-PSK-MISMATCH") > 0) ev = "psk_mismatch"
+        else if (index($0, "DFS-RADAR-DETECTED") > 0) ev = "dfs_radar"
+        else if (index($0, "DFS-CAC-") > 0 || index($0, "DFS-NOP-FINISHED") > 0) ev = "dfs_cac"
+        else if (index($0, "BSS-TM-") > 0) ev = "roam_btm"
+        else if (index($0, "FT ") > 0 || index($0, "FT-") > 0 || index($0, "reassociated") > 0) ev = "roam_ft"
+        else if (index($0, "deauthenticated") > 0 || index($0, "disassociated") > 0) ev = "deauth"
+        else if (index($0, "WRONG_KEY") > 0 || index($0, "4-way handshake") > 0 || index($0, "EAP-FAILURE") > 0) ev = "auth_fail"
+        else next
+
+        pos = index($0, "hostapd:")
+        if (pos == 0) next
+        prefix = substr($0, 1, pos - 1)
+        body = substr($0, pos + 8)
+        sub(/^[[:space:]]+/, "", body)
+
+        ts = prefix
+        sub(/[[:space:]]+[a-zA-Z0-9._-]+\.[a-zA-Z0-9._-]+[[:space:]]*$/, "", ts)
+        sub(/[[:space:]]+$/, "", ts)
+
+        iface = ""
+        if (match(body, /^[a-zA-Z0-9._-]+:[[:space:]]/)) {
+            iface = substr(body, 1, RLENGTH - 2)
+            body = substr(body, RLENGTH + 1)
+            sub(/^[[:space:]]+/, "", body)
+        }
+        if (iface == "" && match(body, /^STA[[:space:]]/)) iface = ""
+
+        mac = find_mac(body)
+        reason = find_reason(body)
+        host = (mac in dhcp_host && dhcp_host[mac] != "") ? dhcp_host[mac] : ((mac in uci_host) ? uci_host[mac] : ((mac in eth_host) ? eth_host[mac] : ""))
+        ip = (mac in dhcp_ip) ? dhcp_ip[mac] : ((mac in neigh_v4) ? neigh_v4[mac] : ((mac in uci_ip) ? uci_ip[mac] : ""))
+        gsub(US, " ", body)
+        if (length(body) > 160) body = substr(body, 1, 160)
+
+        cnt++
+        ev_rows[cnt] = ts US ev US iface US mac US host US ip US reason US body
+    }
+    END {
+        start = cnt - LIMIT + 1
+        if (start < 1) start = 1
+        for (i = cnt; i >= start; i--) print ev_rows[i]
+    }')
+
+    json_init
+    json_add_int timestamp "$(date +%s)"
+    json_add_array events
+    if [ -n "$event_rows" ]; then
+        while IFS="$US" read -r ts ev iface mac host ip reason detail; do
+            [ -n "$ev" ] || continue
+            json_add_object ''
+            json_add_string time "$ts"
+            json_add_string type "$ev"
+            json_add_string iface "$iface"
+            json_add_string mac "$mac"
+            json_add_string hostname "$host"
+            json_add_string ip "$ip"
+            if is_uint "$reason"; then json_add_int reason "$reason"; else json_add_null reason; fi
+            json_add_string detail "$detail"
+            json_close_object
+        done <<EOF
+$event_rows
+EOF
+    fi
+    json_close_array
+    json_dump
+}
+
+handle_scan() {
+    input=$(cat)
+    req_iface=''
+    if [ -n "$input" ]; then
+        json_load "$input" 2>/dev/null || true
+        json_get_var req_iface iface 2>/dev/null || req_iface=''
+    fi
+
+    ifaces_raw=$(iw dev 2>/dev/null) || {
+        json_init
+        json_add_string error 'Unable to list Wi-Fi interfaces'
+        json_dump
+        exit 0
+    }
+    ap_rows=$(parse_ap_ifaces "$ifaces_raw")
+    if [ -z "$ap_rows" ]; then
+        json_init
+        json_add_int timestamp "$(date +%s)"
+        json_add_array networks
+        json_close_array
+        json_add_string warning ''
+        json_dump
+        exit 0
+    fi
+
+    if [ -n "$req_iface" ]; then
+        if ! iface_is_ap "$req_iface" "$ap_rows"; then
+            json_init
+            json_add_string error 'Unknown Wi-Fi interface'
+            json_dump
+            exit 0
+        fi
+        scan_ifaces=$req_iface
+    else
+        scan_ifaces=$(printf '%s\n' "$ap_rows" | awk -F "$US" '!seen[$1 "|" $4]++ {print $2}')
+    fi
+
+    own_bssids=$(printf '%s\n' "$ap_rows" | awk -F "$US" '$3 != "" {print $3}')
+    scan_stream=''
+    errors=''
+    for iface in $scan_ifaces; do
+        out=$(iw dev "$iface" scan ap-force 2>/dev/null || iw dev "$iface" scan 2>/dev/null) || {
+            errors="${errors:+$errors }$iface"
+            continue
+        }
+        scan_stream="${scan_stream}${out}
+"
+    done
+
+    net_rows=$({
+        printf '===OWN===\n'
+        printf '%s\n' "$own_bssids"
+        printf '===SCAN===\n'
+        printf '%s' "$scan_stream"
+    } | awk -v US="$US" '
+    function band_of(f) {
+        if (f >= 2400 && f < 2500) return "2.4"
+        if (f >= 4900 && f < 5925) return "5"
+        if (f >= 5925 && f <= 7125) return "6"
+        return "unknown"
+    }
+    function chan_of(f) {
+        if (f == 2484) return 14
+        if (f >= 2412 && f <= 2472) return int((f - 2407) / 5)
+        if (f >= 5180 && f <= 5885) return int((f - 5000) / 5)
+        if (f == 5935) return 2
+        if (f >= 5955 && f <= 7115) return int((f - 5950) / 5)
+        return ""
+    }
+    function flush_bss(   b, c, sec, w) {
+        if (bssid == "") return
+        b = (freq != "" ? band_of(freq + 0) : "unknown")
+        c = (ch != "" ? ch : (freq != "" ? chan_of(freq + 0) : ""))
+        w = (width != "" ? width : "20")
+        if (has_sae && has_psk) sec = "WPA2/WPA3"
+        else if (has_sae) sec = "WPA3"
+        else if (has_rsn) sec = "WPA2"
+        else if (has_wpa) sec = "WPA"
+        else if (has_priv) sec = "WEP"
+        else sec = "Open"
+        key = bssid "|" freq
+        if (!(key in best_sig) || (sig != "" && (best_sig[key] == "" || (sig + 0) > (best_sig[key] + 0)))) {
+            best_sig[key] = sig
+            rows[key] = bssid US b US c US freq US w US sig US sec US ((bssid in own) ? "1" : "0") US ssid
+        }
+    }
+    /^===OWN===$/ { sec = "own"; next }
+    /^===SCAN===$/ { sec = "scan"; next }
+    sec == "own" {
+        if ($1 != "") own[tolower($1)] = 1
+        next
+    }
+    sec == "scan" {
+        if (/^BSS[[:space:]]+[0-9a-fA-F:]+/) {
+            flush_bss()
+            bssid = tolower($2)
+            sub(/\(.*/, "", bssid)
+            freq = ""; ch = ""; width = ""; sig = ""; ssid = ""
+            has_priv = 0; has_rsn = 0; has_wpa = 0; has_sae = 0; has_psk = 0; in_ie = ""
+            next
+        }
+        if (bssid == "") next
+        if ($1 == "freq:") {
+            f = $2; sub(/\..*/, "", f)
+            if (f ~ /^[0-9]+$/) freq = f
+            next
+        }
+        if ($1 == "signal:") {
+            s = $2; sub(/\..*/, "", s)
+            if (s ~ /^-?[0-9]+$/) sig = s
+            next
+        }
+        if ($1 == "SSID:") {
+            line = $0; sub(/^[[:space:]]*SSID:[[:space:]]*/, "", line)
+            ssid = line
+            next
+        }
+        if ($1 == "capability:" && index($0, "Privacy") > 0) { has_priv = 1; next }
+        if ($1 == "DS" && $2 == "Parameter" && $3 == "set:" && $4 == "channel" && $5 ~ /^[0-9]+$/) { ch = $5; next }
+        if (index($0, "primary channel:") > 0 && ch == "") {
+            v = $NF; if (v ~ /^[0-9]+$/) ch = v; next
+        }
+        if (/^\t[A-Za-z]/) in_ie = ""
+        if (/^[[:space:]]*HT operation:/) { in_ie = "ht"; next }
+        if (/^[[:space:]]*VHT operation:/) { in_ie = "vht"; next }
+        if (/^[[:space:]]*HE Operation:/ || /^[[:space:]]*HE operation:/) { in_ie = "he"; next }
+        if (/^[[:space:]]*EHT Operation:/ || /^[[:space:]]*EHT operation:/) { in_ie = "eht"; next }
+        if (/^[[:space:]]*RSN:/) { in_ie = "rsn"; has_rsn = 1; next }
+        if (/^[[:space:]]*WPA:/) { in_ie = "wpa"; has_wpa = 1; next }
+        if (in_ie == "ht" && index($0, "secondary channel offset:") > 0) {
+            if (index($0, "no secondary") == 0 && (width == "" || (width + 0) < 40)) width = "40"
+            next
+        }
+        if (in_ie == "vht" && index($0, "channel width:") > 0) {
+            if ((index($0, "160 MHz") > 0 || index($0, "80+80 MHz") > 0) && (width == "" || (width + 0) < 160)) width = "160"
+            else if (index($0, "80 MHz") > 0 && (width == "" || (width + 0) < 80)) width = "80"
+            next
+        }
+        if (in_ie == "he" && index($0, "160 MHz") > 0 && (width == "" || (width + 0) < 160)) { width = "160"; next }
+        if (in_ie == "eht" && index($0, "320 MHz") > 0) { width = "320"; next }
+        if (in_ie == "rsn" && index($0, "Authentication suites:") > 0) {
+            if (index($0, "SAE") > 0) has_sae = 1
+            if (index($0, "PSK") > 0) has_psk = 1
+            next
+        }
+    }
+    END {
+        flush_bss()
+        for (k in rows) print rows[k]
+    }')
+
+    json_init
+    json_add_int timestamp "$(date +%s)"
+    json_add_array networks
+    if [ -n "$net_rows" ]; then
+        while IFS="$US" read -r bssid band ch freq width sig sec own ssid_raw; do
+            [ -n "$bssid" ] || continue
+            ssid=$(unescape_ssid "$ssid_raw")
+            json_add_object ''
+            json_add_string bssid "$bssid"
+            json_add_string ssid "$ssid"
+            json_add_string band "$band"
+            if is_uint "$ch"; then json_add_int channel "$ch"; else json_add_null channel; fi
+            if is_uint "$freq"; then json_add_int freq "$freq"; else json_add_null freq; fi
+            if is_uint "$width"; then json_add_int width "$width"; else json_add_int width 20; fi
+            if is_int "$sig"; then json_add_int signal "$sig"; else json_add_null signal; fi
+            json_add_string security "$sec"
+            if [ "$own" = '1' ]; then json_add_boolean own 1; else json_add_boolean own 0; fi
+            json_close_object
+        done <<EOF
+$net_rows
+EOF
+    fi
+    json_close_array
+    json_add_string warning "$errors"
+    json_dump
+}
+
+handle_disconnect() {
+    input=$(cat)
+    iface=''; mac=''; ban_time=5000; reason=5
+    if [ -n "$input" ]; then
+        json_load "$input" 2>/dev/null || true
+        json_get_var iface iface 2>/dev/null || iface=''
+        json_get_var mac mac 2>/dev/null || mac=''
+        json_get_var req_ban ban_time 2>/dev/null || req_ban=''
+        json_get_var req_reason reason 2>/dev/null || req_reason=''
+        if is_uint "$req_ban"; then ban_time=$req_ban; fi
+        if is_uint "$req_reason"; then reason=$req_reason; fi
+    fi
+
+    [ "$ban_time" -gt 86400000 ] && ban_time=86400000
+    { [ "$reason" -lt 1 ] || [ "$reason" -gt 66 ]; } && reason=5
+
+    ifaces_raw=$(iw dev 2>/dev/null) || {
+        json_init; json_add_string error 'Unable to list Wi-Fi interfaces'; json_dump; exit 0
+    }
+    ap_rows=$(parse_ap_ifaces "$ifaces_raw")
+    if [ -z "$iface" ] || ! iface_is_ap "$iface" "$ap_rows"; then
+        json_init; json_add_string error 'Unknown Wi-Fi interface'; json_dump; exit 0
+    fi
+    if ! is_mac "$mac"; then
+        json_init; json_add_string error 'Invalid MAC address'; json_dump; exit 0
+    fi
+    mac=$(printf '%s' "$mac" | tr 'A-F' 'a-f')
+
+    json_init
+    json_add_string addr "$mac"
+    json_add_int reason "$reason"
+    json_add_boolean deauth 1
+    json_add_int ban_time "$ban_time"
+    payload=$(json_dump)
+
+    if ubus -t 3 call "hostapd.$iface" del_client "$payload" >/dev/null 2>&1; then
+        json_init
+        json_add_boolean ok 1
+        json_dump
+    else
+        json_init
+        json_add_string error 'hostapd rejected client disconnect'
+        json_dump
+    fi
+}
+
+handle_steer() {
+    input=$(cat)
+    iface=''; mac=''; target_iface=''
+    if [ -n "$input" ]; then
+        json_load "$input" 2>/dev/null || true
+        json_get_var iface iface 2>/dev/null || iface=''
+        json_get_var mac mac 2>/dev/null || mac=''
+        json_get_var target_iface target_iface 2>/dev/null || target_iface=''
+    fi
+
+    ifaces_raw=$(iw dev 2>/dev/null) || {
+        json_init; json_add_string error 'Unable to list Wi-Fi interfaces'; json_dump; exit 0
+    }
+    ap_rows=$(parse_ap_ifaces "$ifaces_raw")
+    if [ -z "$iface" ] || ! iface_is_ap "$iface" "$ap_rows"; then
+        json_init; json_add_string error 'Unknown Wi-Fi interface'; json_dump; exit 0
+    fi
+    if [ -z "$target_iface" ] || [ "$target_iface" = "$iface" ] || ! iface_is_ap "$target_iface" "$ap_rows"; then
+        json_init; json_add_string error 'Invalid target Wi-Fi interface'; json_dump; exit 0
+    fi
+    if ! is_mac "$mac"; then
+        json_init; json_add_string error 'Invalid MAC address'; json_dump; exit 0
+    fi
+    mac=$(printf '%s' "$mac" | tr 'A-F' 'a-f')
+
+    nr_raw=$(ubus -t 2 call "hostapd.$target_iface" rrm_nr_get_own 2>/dev/null || true)
+    nr=''
+    if [ -n "$nr_raw" ]; then
+        json_load "$nr_raw" 2>/dev/null || true
+        if json_select value 2>/dev/null; then
+            json_get_var nr 3 2>/dev/null || nr=''
+            json_select .. 2>/dev/null || true
+        fi
+    fi
+    case "$nr" in
+        ''|*[!0-9a-fA-F]*) nr='' ;;
+    esac
+    if [ -z "$nr" ]; then
+        json_init
+        json_add_string error '802.11k/v neighbor report is unavailable on the target interface'
+        json_dump
+        exit 0
+    fi
+
+    json_init
+    json_add_string addr "$mac"
+    json_add_boolean abridged 1
+    json_add_boolean disassociation_imminent 0
+    json_add_int validity_period 20
+    json_add_array neighbors
+    json_add_string '' "$nr"
+    json_close_array
+    payload=$(json_dump)
+
+    if ubus -t 3 call "hostapd.$iface" bss_transition_request "$payload" >/dev/null 2>&1; then
+        json_init
+        json_add_boolean ok 1
+        json_dump
+    else
+        json_init
+        json_add_string error '802.11v steering request failed'
+        json_dump
+    fi
+}
+
+case "${1:-}:${2:-}" in
+    list:*)
+        echo '{"status":{},"events":{"limit":150},"scan":{"iface":"str"},"disconnect":{"iface":"str","mac":"str","ban_time":5000,"reason":5},"steer":{"iface":"str","mac":"str","target_iface":"str"}}'
+        exit 0
+        ;;
+    call:status) handle_status ;;
+    call:events) handle_events ;;
+    call:scan) handle_scan ;;
+    call:disconnect) handle_disconnect ;;
+    call:steer) handle_steer ;;
+    *) exit 1 ;;
+esac
